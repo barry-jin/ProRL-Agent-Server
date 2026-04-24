@@ -31,9 +31,12 @@ EXAMPLE_DIR = Path(__file__).resolve().parent
 DEFAULT_TOPOLOGY = EXAMPLE_DIR / "topology.yaml"
 
 HARNESS_NPM_PACKAGE: dict[str, str] = {
-    "codex": "@openai/codex@latest",
-    "opencode": "opencode-ai@latest",
-    "claude_code": "@anthropic-ai/claude-code@latest",
+    "codex": "@openai/codex@0.122.0",
+    "opencode": "opencode-ai@1.14.19",
+    "claude_code": "@anthropic-ai/claude-code@2.1.116",
+    "gemini_cli": "@google/gemini-cli@0.38.1",
+    "qwen_code": "@qwen-code/qwen-code@0.14.5",
+    "pi": "@mariozechner/pi-coding-agent@0.67.68",
 }
 
 _PREPARE_BASE = (
@@ -47,9 +50,26 @@ _PREPARE_BASE = (
 )
 
 
+_PIP_HARNESS_PACKAGE: dict[str, str] = {
+    "swe_agent": "sweagent==1.0.0",
+    "openhands_sdk": "openhands-sdk==1.18.0 openhands-tools==1.18.0",
+}
+
 def prepare_command_for_harness(harness: str) -> str:
+    # SIF images already have harness packages pre-installed.
+    # Skip install on offline compute nodes; only install if binary missing.
+    if harness in _PIP_HARNESS_PACKAGE:
+        pkg = _PIP_HARNESS_PACKAGE[harness]
+        bin_name = "sweagent" if harness == "swe_agent" else "openhands"
+        return f"command -v {bin_name} > /dev/null 2>&1 || pip install {pkg}; {_PREPARE_BASE}"
     pkg = HARNESS_NPM_PACKAGE[harness]
-    return f"npm install -g {pkg} && {_PREPARE_BASE}"
+    # Map harness to its CLI binary name
+    bin_map = {
+        "codex": "codex", "opencode": "opencode", "claude_code": "claude",
+        "gemini_cli": "gemini", "qwen_code": "qwen", "pi": "pi",
+    }
+    bin_name = bin_map.get(harness, harness)
+    return f"command -v {bin_name} > /dev/null 2>&1 || npm install -g {pkg}; {_PREPARE_BASE}"
 
 
 def runtime_env_for_harness(harness: str) -> dict[str, str]:
@@ -99,6 +119,12 @@ def parse_args() -> argparse.Namespace:
         default=int(os.environ.get("MAX_CONCURRENT", "32")),
         help="Max parallel task submissions.",
     )
+    parser.add_argument(
+        "--sif-dir",
+        default=os.environ.get("POLAR_SIF_DIR"),
+        help="Path to SIF images directory (Apptainer). "
+             "Expected layout: {sif_dir}/swebench-{harness}-{sanitized_id}.sif",
+    )
     return parser.parse_args()
 
 
@@ -120,7 +146,9 @@ def docker_image_exists(image_ref: str) -> bool:
     ).returncode == 0
 
 
-def runtime_image_for_backend(image: str, backend: str) -> str:
+def runtime_image_for_backend(image: str, backend: str, *, sif_path: str | None = None) -> str:
+    if sif_path:
+        return sif_path
     if backend != "apptainer":
         return image
     if image.startswith(("docker-daemon:", "docker://", "oras://")):
@@ -154,6 +182,11 @@ def build_task_request(
 ) -> dict[str, Any]:
     instance_id = str(instance["instance_id"])
     image = runtime_image_for_instance(instance_id)
+    sif_path = None
+    if args.sif_dir:
+        sif_file = Path(args.sif_dir) / f"swebench-{args.harness}-{sanitize_instance_id(instance_id)}.sif"
+        if sif_file.exists():
+            sif_path = str(sif_file)
     return {
         "task_id": f"swebench-{args.harness}-{sanitize_instance_id(instance_id)}-{batch_id}",
         "instruction": str(instance["problem_statement"]).strip(),
@@ -161,7 +194,7 @@ def build_task_request(
         "timeout_seconds": args.timeout_seconds,
         "runtime": {
             "backend": args.runtime_backend,
-            "image": runtime_image_for_backend(image, args.runtime_backend),
+            "image": runtime_image_for_backend(image, args.runtime_backend, sif_path=sif_path),
             "prepare": [{"type": "exec", "command": prepare_command_for_harness(args.harness)}],
             "env": runtime_env_for_harness(args.harness),
             "network": "host",
@@ -169,6 +202,7 @@ def build_task_request(
         },
         "agent": {
             "harness": args.harness,
+            "model_name": "openai/gpt-4o",
             "settings": {},
             "env": {},
         },
@@ -277,11 +311,19 @@ def main() -> int:
     ready: list[dict[str, Any]] = []
     missing_images: list[str] = []
     for instance in instances:
-        image_ref = runtime_image_for_instance(str(instance["instance_id"]))
-        if docker_image_exists(image_ref):
-            ready.append(instance)
+        instance_id = str(instance["instance_id"])
+        if args.sif_dir:
+            sif_file = Path(args.sif_dir) / f"swebench-{args.harness}-{sanitize_instance_id(instance_id)}.sif"
+            if sif_file.exists():
+                ready.append(instance)
+            else:
+                missing_images.append(str(sif_file))
         else:
-            missing_images.append(image_ref)
+            image_ref = runtime_image_for_instance(instance_id)
+            if docker_image_exists(image_ref):
+                ready.append(instance)
+            else:
+                missing_images.append(image_ref)
 
     if args.instance_id and missing_images:
         raise SystemExit(
@@ -311,16 +353,33 @@ def main() -> int:
     }
     write_json(output_dir / "manifest.json", manifest)
 
+    # Skip instances that already have a response.json (for resume support)
+    already_done: set[str] = set()
+    if output_dir.exists():
+        for resp_file in output_dir.glob("*/response.json"):
+            already_done.add(resp_file.parent.name)
+
     prepared: list[tuple[str, dict[str, Any], Path, Path]] = []
+    skipped = 0
     for instance in instances:
         iid = str(instance["instance_id"])
-        task_dir = output_dir / sanitize_instance_id(iid)
+        sid = sanitize_instance_id(iid)
+        if sid in already_done:
+            skipped += 1
+            continue
+        task_dir = output_dir / sid
         req_path = task_dir / "request.json"
         resp_path = task_dir / "response.json"
         payload = build_task_request(args, instance=instance, batch_id=batch_id)
         write_json(req_path, payload)
         prepared.append((iid, payload, req_path, resp_path))
+    if skipped:
+        print(f"Skipping {skipped} already-completed instance(s).")
     print(f"Wrote {len(prepared)} request file(s) under {output_dir}")
+
+    if not prepared:
+        print("All instances already completed. Nothing to submit.")
+        return 0
 
     max_workers = min(len(prepared), args.max_concurrent)
     print(f"Submitting {len(prepared)} task(s) (max_concurrent={max_workers}) ...")

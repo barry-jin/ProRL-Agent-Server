@@ -17,6 +17,7 @@ def _builtin_harness_map() -> dict[str, type[BaseHarness]]:
     from polar.agent.harnesses.pi import PiHarness
     from polar.agent.harnesses.qwen_code import QwenCodeHarness
     from polar.agent.harnesses.shell import ShellHarness
+    from polar.agent.harnesses.swe_agent import SweAgentHarness
 
     return {
         "claude_code": ClaudeCodeHarness,
@@ -27,6 +28,7 @@ def _builtin_harness_map() -> dict[str, type[BaseHarness]]:
         "pi": PiHarness,
         "qwen_code": QwenCodeHarness,
         "shell": ShellHarness,
+        "swe_agent": SweAgentHarness,
     }
 
 
