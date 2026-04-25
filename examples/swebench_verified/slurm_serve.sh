@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=polar-orig-serve
+#SBATCH --job-name=polar-serve
 #SBATCH --output=serve_%j.out
 #SBATCH --error=serve_%j.err
 #SBATCH --nodes=1
@@ -8,7 +8,7 @@
 #SBATCH --mem=512G
 #SBATCH --gres=gpu:8
 #SBATCH --time=04:00:00
-#SBATCH --partition=interactive
+#SBATCH --partition=PARTITION
 ##SBATCH --account=YOUR_SLURM_ACCOUNT
 
 # Optional POLAR_WORKSPACE: site prefix (polar/.venv, polar/sif_images, apptainer, cuda). If unset, uses repo-local .venv and sif_images.
@@ -36,9 +36,11 @@ SGLANG_PORT=18000
 ROLLOUT_PORT=18080
 GATEWAY_PORT=18100
 
-# HuggingFace cache (offline, pre-downloaded — model at default ~/.cache/huggingface)
+# HuggingFace cache (offline, pre-downloaded)
 export HF_HUB_OFFLINE=1
 export PYTHONNOUSERSITE=1
+# Point to shared lustre cache so all compute nodes can find model weights
+export HF_HOME="${POLAR_HF_HOME:-${HOME}/.cache/huggingface}"
 
 if [ -n "${WORKSPACE}" ]; then
     export PATH=${WORKSPACE}/apptainer/usr/bin:$PATH
@@ -50,10 +52,10 @@ fi
 
 NODE_HOSTNAME=$(hostname)
 
-echo "[polar-orig] Job ${SLURM_JOB_ID} on ${NODE_HOSTNAME}"
-echo "[polar-orig] Model: ${MODEL_NAME}"
-echo "[polar-orig] TP: ${TP_SIZE}"
-echo "[polar-orig] Parser: ${TOOL_CALL_PARSER}"
+echo "[polar-serve] Job ${SLURM_JOB_ID} on ${NODE_HOSTNAME}"
+echo "[polar-serve] Model: ${MODEL_NAME}"
+echo "[polar-serve] TP: ${TP_SIZE}"
+echo "[polar-serve] Parser: ${TOOL_CALL_PARSER}"
 
 mkdir -p "${RESULTS_DIR}"
 
@@ -61,11 +63,11 @@ if [ -d "${VENV_DIR}" ]; then
     # shellcheck source=/dev/null
     source "${VENV_DIR}/bin/activate"
     export PYTHONPATH="${REPO_DIR}/src:${PYTHONPATH:-}"
-    echo "[polar-orig] Using venv at ${VENV_DIR}"
-    echo "[polar-orig] PYTHONPATH=${PYTHONPATH}"
+    echo "[polar-serve] Using venv at ${VENV_DIR}"
+    echo "[polar-serve] PYTHONPATH=${PYTHONPATH}"
 else
-    echo "[polar-orig] ERROR: No venv found at ${VENV_DIR}"
-    echo "[polar-orig] Set POLAR_VENV or POLAR_WORKSPACE (see script header)"
+    echo "[polar-serve] ERROR: No venv found at ${VENV_DIR}"
+    echo "[polar-serve] Set POLAR_VENV or POLAR_WORKSPACE (see script header)"
     exit 1
 fi
 
@@ -75,12 +77,12 @@ if [ ! -f "${DATASET_CACHE}" ] && [ -n "${WORKSPACE}" ]; then
     if [ -f "${EXISTING_CACHE}" ]; then
         mkdir -p "$(dirname "${DATASET_CACHE}")"
         cp "${EXISTING_CACHE}" "${DATASET_CACHE}"
-        echo "[polar-orig] Copied dataset cache from ${EXISTING_CACHE}"
+        echo "[polar-serve] Copied dataset cache from ${EXISTING_CACHE}"
     fi
 fi
 if [ ! -f "${DATASET_CACHE}" ]; then
-    echo "[polar-orig] WARNING: No dataset cache found at ${DATASET_CACHE}"
-    echo "[polar-orig] Will try to load from HuggingFace (may fail offline)"
+    echo "[polar-serve] WARNING: No dataset cache found at ${DATASET_CACHE}"
+    echo "[polar-serve] Will try to load from HuggingFace (may fail offline)"
 fi
 
 # --- Write topology.yaml ---
@@ -110,10 +112,10 @@ gateway:
         base_url: http://127.0.0.1:${SGLANG_PORT}
 EOF
 
-echo "[polar-orig] Topology written to ${TOPOLOGY_FILE}"
+echo "[polar-serve] Topology written to ${TOPOLOGY_FILE}"
 
 # --- Start SGLang ---
-echo "[polar-orig] Starting SGLang on port ${SGLANG_PORT}..."
+echo "[polar-serve] Starting SGLang on port ${SGLANG_PORT}..."
 
 python3 -m sglang.launch_server \
     --model-path "${MODEL_NAME}" \
@@ -130,17 +132,17 @@ python3 -m sglang.launch_server \
     > "${RESULTS_DIR}/sglang.log" 2>&1 &
 
 SGLANG_PID=$!
-echo "[polar-orig] SGLang PID: ${SGLANG_PID}"
+echo "[polar-serve] SGLang PID: ${SGLANG_PID}"
 
 # Wait for SGLang to be ready
-echo "[polar-orig] Waiting for SGLang..."
+echo "[polar-serve] Waiting for SGLang..."
 for i in $(seq 1 240); do
     if curl -sf http://127.0.0.1:${SGLANG_PORT}/health > /dev/null 2>&1; then
-        echo "[polar-orig] SGLang ready after ${i} attempts"
+        echo "[polar-serve] SGLang ready after ${i} attempts"
         break
     fi
     if ! kill -0 ${SGLANG_PID} 2>/dev/null; then
-        echo "[polar-orig] SGLang process died!"
+        echo "[polar-serve] SGLang process died!"
         cat "${RESULTS_DIR}/sglang.log" | tail -30
         exit 1
     fi
@@ -148,13 +150,13 @@ for i in $(seq 1 240); do
 done
 
 if ! curl -sf http://127.0.0.1:${SGLANG_PORT}/health > /dev/null 2>&1; then
-    echo "[polar-orig] SGLang failed to start within timeout"
+    echo "[polar-serve] SGLang failed to start within timeout"
     cat "${RESULTS_DIR}/sglang.log" | tail -30
     exit 1
 fi
 
 # --- Start Rollout Server ---
-echo "[polar-orig] Starting rollout server on port ${ROLLOUT_PORT}..."
+echo "[polar-serve] Starting rollout server on port ${ROLLOUT_PORT}..."
 python3 -m polar.cli serve_rollout -c "${TOPOLOGY_FILE}" \
     > "${RESULTS_DIR}/rollout.log" 2>&1 &
 ROLLOUT_PID=$!
@@ -162,7 +164,7 @@ ROLLOUT_PID=$!
 sleep 3
 
 # --- Start Gateway Server ---
-echo "[polar-orig] Starting gateway on port ${GATEWAY_PORT}..."
+echo "[polar-serve] Starting gateway on port ${GATEWAY_PORT}..."
 python3 -m polar.cli serve_gateway -c "${TOPOLOGY_FILE}" --node-id node-00 \
     > "${RESULTS_DIR}/gateway.log" 2>&1 &
 GATEWAY_PID=$!
@@ -170,10 +172,10 @@ GATEWAY_PID=$!
 sleep 5
 
 # Wait for services to be healthy
-echo "[polar-orig] Waiting for services..."
+echo "[polar-serve] Waiting for services..."
 for i in $(seq 1 60); do
     if curl -sf http://127.0.0.1:${ROLLOUT_PORT}/health > /dev/null 2>&1; then
-        echo "[polar-orig] All services ready!"
+        echo "[polar-serve] All services ready!"
         break
     fi
     sleep 2
@@ -182,10 +184,10 @@ done
 # Write sentinel
 touch "${RESULTS_DIR}/.services_ready"
 
-echo "[polar-orig] === READY ==="
-echo "[polar-orig] Topology: ${TOPOLOGY_FILE}"
-echo "[polar-orig] SIF dir: ${SIF_DIR}"
-echo "[polar-orig] Submit tasks with:"
+echo "[polar-serve] === READY ==="
+echo "[polar-serve] Topology: ${TOPOLOGY_FILE}"
+echo "[polar-serve] SIF dir: ${SIF_DIR}"
+echo "[polar-serve] Submit tasks with:"
 echo "  cd ${REPO_DIR}/examples/swebench_verified && \\"
 echo "  PYTHONPATH=${REPO_DIR}/src python3 submit_swebench_tasks.py \\"
 echo "    --harness qwen_code \\"
@@ -195,5 +197,5 @@ echo "    --sif-dir ${SIF_DIR} \\"
 echo "    --max-tasks 100"
 
 # Wait forever
-echo "[polar-orig] Waiting indefinitely (scancel ${SLURM_JOB_ID} to stop)"
+echo "[polar-serve] Waiting indefinitely (scancel ${SLURM_JOB_ID} to stop)"
 wait

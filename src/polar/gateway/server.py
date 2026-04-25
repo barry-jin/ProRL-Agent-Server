@@ -8,6 +8,8 @@ import hashlib
 import json
 import logging
 import os
+import re
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -64,6 +66,8 @@ class GatewayState:
 _state: GatewayState | None = None
 _configured_topology_path: str | None = None
 _configured_node_id: str | None = None
+_max_model_len: int | None = None
+_DEFAULT_MAX_OUTPUT_TOKENS = 4096
 
 
 def configure_server(topology_path: str = "topology.yaml", *, node_id: str | None = None) -> None:
@@ -118,9 +122,29 @@ def get_state() -> GatewayState:
     return _state
 
 
+async def _fetch_max_model_len(base_url: str) -> int | None:
+    """Query the SGLang backend for max_model_len at startup."""
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(f"{base_url}/v1/models")
+            resp.raise_for_status()
+            data = resp.json().get("data", [])
+            if data:
+                return data[0].get("max_model_len")
+    except Exception as exc:
+        logger.warning("Could not fetch max_model_len: %s", exc)
+    return None
+
+
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
+    global _max_model_len
     state = get_state()
+    _max_model_len = await _fetch_max_model_len(state.node.sglang_base_url)
+    if _max_model_len:
+        logger.info("Backend max_model_len: %d", _max_model_len)
     await state.node_manager.start()
     try:
         yield
@@ -314,6 +338,221 @@ def _completion_metadata(session_info: Any | None) -> dict[str, Any]:
     return metadata
 
 
+# ---------------------------------------------------------------------------
+# Token management & context condensation
+# ---------------------------------------------------------------------------
+
+
+def _clamp_max_tokens(request: dict[str, Any]) -> None:
+    """Reduce max_tokens / max_completion_tokens so it leaves room for input.
+
+    Reserves at least 25% of the context window (min 2048 tokens) for the
+    input prompt.  Handles both ``max_tokens`` (legacy) and
+    ``max_completion_tokens`` (modern OpenAI API used by litellm/openhands).
+    """
+    global _max_model_len
+    if _max_model_len:
+        input_reserve = max(_max_model_len // 4, 2048)
+        limit = _max_model_len - input_reserve
+    else:
+        limit = _DEFAULT_MAX_OUTPUT_TOKENS
+    for key in ("max_tokens", "max_completion_tokens"):
+        val = request.get(key)
+        if val is not None and isinstance(val, int) and val > limit:
+            logger.info(
+                "Clamped %s from %d to %d (model limit %s, input reserve %d)",
+                key, val, limit, _max_model_len or "default",
+                input_reserve if _max_model_len else 0,
+            )
+            request[key] = limit
+
+
+def _try_reduce_max_tokens_from_error(
+    error_msg: str,
+    request: dict[str, Any],
+) -> bool:
+    """On a vLLM token-limit 400 error, shrink output-token fields by ~30%.
+
+    Returns True if any field was lowered (caller should retry).
+    """
+    if "maximum context length" not in error_msg:
+        return False
+
+    changed = False
+    for key in ("max_tokens", "max_completion_tokens"):
+        old = request.get(key)
+        if isinstance(old, int) and old > 128:
+            new = max(128, old * 7 // 10)  # ~30% reduction
+            logger.info("Auto-reducing %s from %d to %d", key, old, new)
+            request[key] = new
+            changed = True
+
+    # If no output-token field exists, add one at 1/4 of context.
+    if not changed and _max_model_len:
+        for key in ("max_tokens", "max_completion_tokens"):
+            if key not in request:
+                new = _max_model_len // 4
+                logger.info("Adding %s=%d to constrain output", key, new)
+                request[key] = new
+                changed = True
+                break
+
+    return changed
+
+
+def _condense_context(
+    request: dict[str, Any],
+    *,
+    level: int = 1,
+) -> bool:
+    """Truncate tool descriptions and system messages to reduce token count.
+
+    Level 1 (moderate): tool desc <= 300 chars, system <= 4000 chars.
+    Level 2 (aggressive): tool desc <= 100 chars, system <= 1000 chars.
+
+    Returns True if any modifications were made.
+    """
+    if level <= 0:
+        return False
+    max_tool_desc = 300 if level == 1 else 100
+    max_sys_msg = 4000 if level == 1 else 1000
+    changed = False
+
+    for tool in request.get("tools", []):
+        func = tool.get("function", {})
+        desc = func.get("description", "")
+        if len(desc) > max_tool_desc:
+            cut = desc[:max_tool_desc]
+            sp = cut.rfind(" ")
+            if sp > max_tool_desc // 2:
+                cut = cut[:sp]
+            func["description"] = cut + "..."
+            changed = True
+
+    for msg in request.get("messages", []):
+        if msg.get("role") == "system":
+            content = msg.get("content", "")
+            if isinstance(content, str) and len(content) > max_sys_msg:
+                msg["content"] = content[:max_sys_msg] + "\n[...condensed for context limit...]"
+                changed = True
+
+    if changed:
+        logger.info("Condensed context (level %d)", level)
+    return changed
+
+
+def _should_condense(request: dict[str, Any]) -> bool:
+    """Return True if the request is estimated to exceed the context window."""
+    global _max_model_len
+    if not _max_model_len:
+        return False
+    max_output = 0
+    for key in ("max_tokens", "max_completion_tokens"):
+        val = request.get(key)
+        if isinstance(val, int) and val > max_output:
+            max_output = val
+    max_output = max_output or _DEFAULT_MAX_OUTPUT_TOKENS
+    available = _max_model_len - max_output
+    total_chars = len(json.dumps(request.get("messages", [])))
+    total_chars += len(json.dumps(request.get("tools", [])))
+    # Rough estimate: 4 chars ~= 1 token
+    return total_chars // 4 > int(available * 0.85)
+
+
+# ---------------------------------------------------------------------------
+# XML tool-call extraction (for models that emit <tool_call> XML)
+# ---------------------------------------------------------------------------
+
+_TOOL_CALL_XML_RE = re.compile(
+    r"<tool_call>(.*?)</tool_call>",
+    re.DOTALL,
+)
+_FUNCTION_XML_RE = re.compile(r"<function=(\w+)>")
+_PARAM_XML_RE = re.compile(
+    r"<parameter=(\w+)>(.*?)</parameter>",
+    re.DOTALL,
+)
+
+
+def _parse_function_xml(raw: str) -> dict[str, Any] | None:
+    """Parse Qwen3 XML format: ``<function=name><parameter=k>v</parameter>``."""
+    m = _FUNCTION_XML_RE.search(raw)
+    if not m:
+        return None
+    name = m.group(1)
+    params: dict[str, Any] = {}
+    for pm in _PARAM_XML_RE.finditer(raw):
+        val = pm.group(2).strip()
+        try:
+            val = json.loads(val)
+        except (json.JSONDecodeError, TypeError):
+            pass
+        params[pm.group(1)] = val
+    return {"name": name, "arguments": params}
+
+
+def _extract_xml_tool_calls(content: str) -> tuple[str, list[dict[str, Any]]]:
+    """Parse ``<tool_call>`` XML blocks from *content* into structured tool_calls.
+
+    Returns ``(cleaned_content, tool_calls_list)``.
+    """
+    tool_calls: list[dict[str, Any]] = []
+    for match in _TOOL_CALL_XML_RE.finditer(content):
+        raw = match.group(1).strip()
+        try:
+            obj = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            obj = _parse_function_xml(raw)
+            if obj is None:
+                continue
+        name = obj.get("name") or obj.get("function", "")
+        arguments = obj.get("arguments") or obj.get("parameters") or {}
+        if not name:
+            continue
+        if isinstance(arguments, dict):
+            arguments = json.dumps(arguments)
+        elif not isinstance(arguments, str):
+            arguments = json.dumps(arguments)
+        tool_calls.append({
+            "id": f"call_{uuid.uuid4().hex[:24]}",
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": arguments,
+            },
+        })
+
+    if tool_calls:
+        cleaned = _TOOL_CALL_XML_RE.sub("", content).strip()
+    else:
+        cleaned = content
+    return cleaned, tool_calls
+
+
+def _sanitize_tool_calls(response: dict[str, Any]) -> None:
+    """If the response has no structured tool_calls but content contains
+    ``<tool_call>`` XML, extract them and populate the tool_calls field."""
+    choices = response.get("choices")
+    if not choices:
+        return
+    message = choices[0].get("message")
+    if not message:
+        return
+
+    existing_tcs = message.get("tool_calls") or []
+    content = message.get("content") or ""
+
+    if existing_tcs or "<tool_call>" not in content:
+        return
+
+    cleaned, extracted = _extract_xml_tool_calls(content)
+    if extracted:
+        message["tool_calls"] = extracted
+        message["content"] = cleaned or None
+        choices[0]["finish_reason"] = "tool_calls"
+        logger.info("Extracted %d XML tool call(s) from response content", len(extracted))
+
+
 def format_stream_output(
     api_type: APIType,
     transformer: BaseTransformer,
@@ -490,6 +729,9 @@ async def proxy_request(request: Request, path: str):
     transformed_body["_polar_model_served"] = state.node.model_served
     openai_request = transformer.transform_request(transformed_body)
     openai_request["model"] = state.node.model_served
+    _clamp_max_tokens(openai_request)
+    if _should_condense(openai_request):
+        _condense_context(openai_request, level=1)
     is_streaming = openai_request.get("stream", False)
 
     if is_streaming:
@@ -524,11 +766,32 @@ async def _handle_non_streaming(
     session_info: Any | None,
 ) -> JSONResponse:
     state = get_state()
-    try:
-        response = await state.sglang.completion(openai_request)
-    except UpstreamError as exc:
-        logger.warning("Non-streaming upstream error for session %s: %s", session_id, exc)
-        return _upstream_error_response(api_type, exc)
+    last_exc: UpstreamError | None = None
+    response: dict[str, Any] | None = None
+    for _attempt in range(5):
+        try:
+            response = await state.sglang.completion(openai_request)
+            break
+        except UpstreamHTTPError as exc:
+            last_exc = exc
+            if exc.status_code == 400 and "maximum context length" in str(exc):
+                logger.warning(
+                    "Token limit error (attempt %d) for session %s: %s",
+                    _attempt + 1, session_id, exc,
+                )
+                reduced = _try_reduce_max_tokens_from_error(str(exc), openai_request)
+                condensed = _condense_context(openai_request, level=min(_attempt + 1, 2))
+                if reduced or condensed:
+                    continue
+            return _upstream_error_response(api_type, exc)
+        except UpstreamError as exc:
+            logger.warning("Non-streaming upstream error for session %s: %s", session_id, exc)
+            return _upstream_error_response(api_type, exc)
+    else:
+        logger.warning("Exhausted retries for session %s: %s", session_id, last_exc)
+        return _upstream_error_response(api_type, last_exc)
+
+    _sanitize_tool_calls(response)
 
     state.storage.save_message(
         session_id,
@@ -559,11 +822,32 @@ async def _handle_streaming(
     state = get_state()
     non_stream_request = {k: v for k, v in openai_request.items() if k != "stream_options"}
     non_stream_request["stream"] = False
-    try:
-        response = await state.sglang.completion(non_stream_request)
-    except UpstreamError as exc:
-        logger.warning("Upstream error for streaming session %s: %s", session_id, exc)
-        return _upstream_error_response(api_type, exc)
+    last_exc: UpstreamError | None = None
+    response: dict[str, Any] | None = None
+    for _attempt in range(5):
+        try:
+            response = await state.sglang.completion(non_stream_request)
+            break
+        except UpstreamHTTPError as exc:
+            last_exc = exc
+            if exc.status_code == 400 and "maximum context length" in str(exc):
+                logger.warning(
+                    "Token limit error (attempt %d) for streaming session %s: %s",
+                    _attempt + 1, session_id, exc,
+                )
+                reduced = _try_reduce_max_tokens_from_error(str(exc), non_stream_request)
+                condensed = _condense_context(non_stream_request, level=min(_attempt + 1, 2))
+                if reduced or condensed:
+                    continue
+            return _upstream_error_response(api_type, exc)
+        except UpstreamError as exc:
+            logger.warning("Upstream error for streaming session %s: %s", session_id, exc)
+            return _upstream_error_response(api_type, exc)
+    else:
+        logger.warning("Exhausted retries for streaming session %s: %s", session_id, last_exc)
+        return _upstream_error_response(api_type, last_exc)
+
+    _sanitize_tool_calls(response)
 
     state.storage.save_message(
         session_id,

@@ -14,7 +14,7 @@ HARNESS_IMAGE_PREFIX = "polar-swebench"
 
 SUPPORTED_HARNESSES = (
     "opencode", "codex", "claude_code", "gemini_cli",
-    "qwen_code", "openhands_sdk", "swe_agent",
+    "qwen_code", "openhands_sdk", "swe_agent", "pi",
 )
 
 
